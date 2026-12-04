@@ -1,0 +1,34 @@
+#octo-hold-speed-indicator-116 {
+  position: fixed !important;
+  z-index: 2147483647 !important;
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-height: 38px;
+  padding: 0 19px;
+  margin: 0;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(31, 31, 33, 0.96);
+  color: #fff;
+  font: 700 13px/1.2 Arial, Helvetica, sans-serif;
+  letter-spacing: 0;
+  white-space: nowrap;
+  box-shadow: 0 9px 24px rgba(0, 0, 0, 0.34), 0 2px 7px rgba(0, 0, 0, 0.18);
+  pointer-events: none !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  contain: layout style paint;
+  opacity: 0 !important;
+  visibility: hidden !important;
+  transform: translateX(-50%) translateY(-5px);
+  transition: opacity .3s ease, transform .3s ease, visibility 0s linear .3s;
+}
+
+#octo-hold-speed-indicator-116[data-active="1"] {
+  opacity: 1 !important;
+  visibility: visible !important;
+  transform: translateX(-50%) translateY(0);
+  transition: opacity .3s ease, transform .3s ease, visibility 0s;
+}

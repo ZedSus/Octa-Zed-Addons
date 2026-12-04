@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Настройки — ZedAddons</title>
+  <link rel="stylesheet" href="settings.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="header">
+      <img class="app-icon" src="icon.png" alt="">
+      <div class="headings">
+        <h1>Настройки</h1>
+        <p>Функции и ускорение видео · ZedAddons v1.0.0</p>
+      </div>
+    </header>
+
+
+    <section class="section feature-section">
+      <div class="label-row feature-heading">
+        <h2>Функции ZedAddons</h2>
+        <span class="feature-caption">Вкл. / Выкл.</span>
+      </div>
+      <div class="feature-list">
+        <label class="feature-option">
+          <span class="feature-copy">
+            <span class="feature-title">Быстрый репост</span>
+            <span class="feature-description">Показывать кнопку репоста в панели действий видео.</span>
+          </span>
+          <input class="feature-checkbox" type="checkbox" data-setting-key="show_quick_repost" aria-label="Включить быстрый репост">
+        </label>
+        <label class="feature-option">
+          <span class="feature-copy">
+            <span class="feature-title">Поворот видео</span>
+            <span class="feature-description">Показывать кнопку поворота видео.</span>
+          </span>
+          <input class="feature-checkbox" type="checkbox" data-setting-key="show_rotate_button" aria-label="Включить поворот видео">
+        </label>
+        <label class="feature-option">
+          <span class="feature-copy">
+            <span class="feature-title">Пропуск LIVE</span>
+            <span class="feature-description">Автоматически пропускать LIVE в рекомендательной ленте.</span>
+          </span>
+          <input class="feature-checkbox" type="checkbox" data-setting-key="auto_skip_live" aria-label="Включить пропуск LIVE">
+        </label>
+        <label class="feature-option">
+          <span class="feature-copy">
+            <span class="feature-title">Ускорение видео</span>
+            <span class="feature-description">Разрешить ускорение при удержании назначенных клавиш.</span>
+          </span>
+          <input class="feature-checkbox" type="checkbox" data-setting-key="enable_video_speed" aria-label="Включить ускорение видео">
+        </label>
+      </div>
+      <p class="hint">Изменения применяются сразу. Каждую функцию можно включать и выключать независимо.</p>
+    </section>
+
+    <section class="section">
+      <div class="label-row">
+        <label for="speed">Скорость ускорения</label>
+        <output id="speed-value" for="speed">2x</output>
+      </div>
+      <input id="speed" class="range" type="range" min="1" max="5" step="0.05" value="2">
+      <div class="range-labels" aria-hidden="true">
+        <span>1x</span><span>2x</span><span>3x</span><span>4x</span><span>5x</span>
+      </div>
+      <p class="hint">Доступны промежуточные значения с шагом 0,05x: например, 1,5x и 1,75x.</p>
+    </section>
+
+    <section class="section">
+      <div class="label-row"><label>Клавиша или сочетание клавиш</label></div>
+      <div class="shortcut-row">
+        <code id="shortcut-value">Shift+W</code>
+        <button id="capture-shortcut" class="secondary" type="button">Изменить</button>
+      </div>
+      <p id="shortcut-hint" class="hint">По умолчанию: Shift + W. Пробел нельзя назначить ни отдельно, ни в сочетании. Escape — отмена.</p>
+    </section>
+
+    <section class="status-section">
+      <div class="status-heading">Состояние плагина</div>
+      <div id="status" class="status" role="status" aria-live="polite">Подключение…</div>
+      <button id="refresh-status" class="text-button" type="button">Обновить состояние</button>
+    </section>
+
+    <footer class="footer">
+      <div class="footer-info">
+        <span class="author">Автор: Zedsussy</span>
+        <span class="author-note">Код написан нейросетью и в основном создавался для использования автором</span>
+        <span id="save-status" role="status" aria-live="polite">Настройки загружаются…</span>
+      </div>
+      <button id="close" class="primary" type="button">Готово</button>
+    </footer>
+  </main>
+  <script src="settings.js"></script>
+</body>
+</html>
