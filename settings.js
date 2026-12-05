@@ -1,4 +1,4 @@
-/* ZedAddons shared settings window — version 1.0.1 */
+/* ZedAddons shared settings window — version 1.0.2 */
 'use strict';
 
 const speedInput = document.getElementById('speed');

@@ -9,14 +9,15 @@ let enabled = true;
 let pageRunBusy = false;
 let pageRunQueued = false;
 let offVideoChange = null;
+let currentTheme = null;
 
 // Runs inside TikTok's isolated page world. It adds one cloned action item
 // after Share and delegates the actual action to TikTok's own Share menu.
 const PAGE_BOOTSTRAP = String.raw`(() => {
   // Stop every previous page-world implementation before installing this
-  // version. The V3 key is intentional: otherwise an already-running V2
-  // manager would keep its old state logic after the plugin update.
-  const PREVIOUS_KEYS = ['__octoZedQuickRepostV1', '__octoZedQuickRepostV2'];
+  // version. The V4 key ensures an already-running manager is replaced when
+  // the plugin is updated without changing its public package version.
+  const PREVIOUS_KEYS = ['__octoZedQuickRepostV1', '__octoZedQuickRepostV2', '__octoZedQuickRepostV3'];
   for (const previousKey of PREVIOUS_KEYS) {
     const previous = globalThis[previousKey];
     if (previous && typeof previous.stop === 'function') {
@@ -24,9 +25,10 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
     }
     try { delete globalThis[previousKey]; } catch (_) {}
   }
-  const KEY = '__octoZedQuickRepostV3';
+  const KEY = '__octoZedQuickRepostV4';
   const existing = globalThis[KEY];
   if (existing) {
+    existing.setTheme(args && args.theme);
     existing.setEnabled(Boolean(args && args.enabled));
     existing.refresh();
     return true;
@@ -35,6 +37,11 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
   const ATTR = 'data-octo-quick-repost';
   const STATE_ATTR = 'data-octo-quick-repost-state';
   const STYLE_ID = '__octo_zed_quick_repost_style';
+  function setTheme(theme) {
+    const tokens = theme && theme.tokens && typeof theme.tokens === 'object' ? theme.tokens : {};
+    const primary = typeof tokens.primary === 'string' && tokens.primary.trim() ? tokens.primary : '#8b80f9';
+    document.documentElement.style.setProperty('--octo-quick-repost-active', primary);
+  }
   const LIKE_SELECTOR = '[data-e2e="like-icon"], [data-e2e="browse-like-icon"]';
   const COMMENT_SELECTOR = '[data-e2e="comment-icon"], [data-e2e="browse-comment-icon"]';
   const FAVORITE_SELECTOR = '[data-e2e="collect-icon"], [data-e2e="browse-collect-icon"], [data-e2e="favorite-icon"], [data-e2e="browse-favorite-icon"]';
@@ -49,11 +56,13 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
   const REPOST_ICON = '<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>';
   const SHARE_WORDS = /^(поделиться|share|поділитися|бөлісу)$/i;
   const states = new Map();
+  const ephemeralIds = new WeakMap();
+  let nextEphemeralId = 0;
+  const busyIds = new Set();
   let enabled = false;
   let stopped = false;
   let observer = null;
   let debounceTimer = 0;
-  let busy = false;
   let style = null;
 
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -112,35 +121,62 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
     const scope = card || section;
     const parts = [];
 
-    // Use a composite identity. TikTok can recycle an action column while
-    // keeping its wrapper/link, so the media source is included as well.
-    const links = scope.querySelectorAll ? scope.querySelectorAll('a[href*="/video/"], a[href*="/photo/"]') : [];
-    for (const link of links) {
-      const href = link.getAttribute('href') || '';
-      const match = /\/(?:video|photo)\/(\d+)/.exec(href);
-      if (match) {
-        parts.push('id:' + match[1]);
+    // Resolve the content ID from the nearest ancestor that actually contains
+    // the action column and its video/photo link. The action column itself is
+    // frequently re-mounted when Like/Collect updates; using only its parent
+    // produced an ephemeral key, so a fresh button could lose its active color.
+    // Stop at the first matching ancestor to avoid accidentally taking an ID
+    // from a neighbouring card in a large feed container.
+    let ancestor = section;
+    for (let depth = 0; depth < 9 && ancestor && ancestor !== document.body; depth++, ancestor = ancestor.parentElement) {
+      const links = ancestor.querySelectorAll
+        ? ancestor.querySelectorAll('a[href*="/video/"], a[href*="/photo/"]')
+        : [];
+      const foundIds = new Set();
+      for (const link of links) {
+        const href = link.getAttribute('href') || '';
+        const match = /\/(?:video|photo)\/(\d+)/.exec(href);
+        if (match) foundIds.add(match[1]);
+      }
+      if (foundIds.size === 1) {
+        parts.push('id:' + [...foundIds][0]);
         break;
       }
     }
 
-    // Prefer TikTok's stable video/photo ID when it exists. Do not combine
-    // it with currentSrc/poster: TikTok may rotate media URLs while the same
-    // video is playing, which previously changed the map key and lost the
-    // repost highlight. Fall back to the media source only when no ID exists.
+    // Prefer stable TikTok content IDs over media URLs. On a video detail
+    // route the pathname ID is stable across returning to the same video,
+    // while currentSrc/poster can change whenever TikTok reloads its player.
     if (parts.length) return parts[0];
+    // Only use the route ID on a video-detail page. On feed routes this
+    // would incorrectly assign the same key to every recycled video card.
+    const routeMatch = /^\/@[^/]+\/(?:video|photo)\/(\d+)/.exec(location.pathname);
+    const main = document.querySelector('main');
+    if (routeMatch && main && main.contains(scope)) return 'id:' + routeMatch[1];
 
-    const video = scope.querySelector ? scope.querySelector('video') : null;
+    let video = scope.querySelector ? scope.querySelector('video') : null;
+    if (!video) {
+      let parent = section.parentElement;
+      for (let depth = 0; depth < 7 && parent && parent !== document.body && !video; depth++, parent = parent.parentElement) {
+        video = parent.querySelector ? parent.querySelector('video') : null;
+      }
+    }
     if (video) {
-      const source = video.currentSrc || video.src || video.getAttribute('src');
-      if (source && source !== location.href) parts.push('src:' + String(source).split('?')[0]);
+      // Poster URLs are usually stable across CDN stream refreshes; use the
+      // media stream only when no poster identity is available.
       const poster = video.poster || video.getAttribute('poster');
       if (poster) parts.push('poster:' + String(poster).split('?')[0]);
+      else {
+        const source = video.currentSrc || video.src || video.getAttribute('src');
+        if (source && source !== location.href) parts.push('src:' + String(source).split('?')[0]);
+      }
     }
 
-    const routeMatch = /\/(?:video|v)\/(\d+)/.exec(location.pathname);
-    if (routeMatch && !parts.length) parts.push('id:' + routeMatch[1]);
-    return parts.length ? parts.join('|') : null;
+    if (parts.length) return parts.join('|');
+    // Last-resort identity is tied to this action section, never to the page
+    // route. It prevents unrelated controls from sharing a single state.
+    if (!ephemeralIds.has(section)) ephemeralIds.set(section, 'ephemeral:' + (++nextEphemeralId));
+    return ephemeralIds.get(section);
   }
 
   function setState(section, button, on) {
@@ -246,10 +282,15 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
         if (value) label.style.setProperty(property, value);
       }
     }
-    // The label has no TikTok count-node class, transform, padding or offsets.
-    // Its intrinsic width is centred on the same flex axis as the SVG.
-    label.style.setProperty('color', '#fff', 'important');
-    label.style.setProperty('-webkit-text-fill-color', '#fff', 'important');
+    // Keep the label's native TikTok text color independent from the button
+    // state. Only the SVG icon should receive the active repost accent color.
+    const labelColor = template
+      ? getComputedStyle(template).color
+      : getComputedStyle(sourceItem).color;
+    if (labelColor) {
+      label.style.setProperty('color', labelColor, 'important');
+      label.style.setProperty('-webkit-text-fill-color', labelColor, 'important');
+    }
     label.style.setProperty('opacity', '1', 'important');
     button.replaceChildren(svg, label);
   }
@@ -304,7 +345,6 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
       event.preventDefault();
       event.stopPropagation();
       if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
-      if (busy) return;
       void performRepost(section, button);
     };
     button.addEventListener('click', activate, true);
@@ -443,11 +483,16 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
   }
 
   async function performRepost(section, button) {
-    if (busy || !section || !section.isConnected || !button || !button.isConnected) return false;
-    busy = true;
+    if (!section || !section.isConnected || !button || !button.isConnected) return false;
+    const id = itemId(section);
+    if (busyIds.has(id)) return false;
+    busyIds.add(id);
     button.setAttribute('aria-busy', 'true');
+    let remembered = currentState(section);
+    let optimisticState = !remembered;
+    // Reflect the tap immediately, even while TikTok is opening its share menu.
+    setState(section, button, optimisticState);
     try {
-      const remembered = currentState(section);
       const shareIcon = section.querySelector(SHARE_SELECTOR);
       const shareButton = shareIcon && (shareIcon.closest('button, [role="button"]') || shareIcon);
       const nativeIcon = section.querySelector(NATIVE_REPOST_SELECTOR);
@@ -460,16 +505,16 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
       }
 
       if (!menuItem && nativeButton) {
-        nativeButton.click();
-        await sleep(300);
-        if (remembered) await confirmRemoveDialog(12);
-        await sleep(250);
         const target = !remembered;
+        optimisticState = target;
         setState(section, button, target);
+        nativeButton.click();
+        if (remembered) await confirmRemoveDialog(12);
         return true;
       }
 
       if (!menuItem) {
+        setState(section, button, remembered);
         console.warn('[Octo Quick Repost] Не удалось найти пункт «Репост» в меню TikTok.');
         return false;
       }
@@ -477,21 +522,26 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
       const beforeMenu = menuItemState(menuItem);
       const actualBefore = beforeMenu !== null ? beforeMenu : remembered;
       const targetState = !actualBefore;
+      // Paint immediately; DOM observers and unrelated TikTok actions must
+      // not control this video's visual state while the native action settles.
+      optimisticState = targetState;
+      setState(section, button, targetState);
       menuItem.click();
 
-      await sleep(360);
+      await sleep(180);
       if (actualBefore) await confirmRemoveDialog(12);
 
-      // The selected Share-menu action is the source of truth. Persist this
+      // The selected Share-menu action is the source of truth. Keep this
       // result for the current video ID and do not immediately replace it with
       // TikTok's transient native ARIA state after the popup closes.
       setState(section, button, targetState);
       return true;
     } catch (error) {
+      if (optimisticState !== null && section && section.isConnected) setState(section, button, remembered);
       console.warn('[Octo Quick Repost] Ошибка выполнения репоста:', error);
       return false;
     } finally {
-      busy = false;
+      busyIds.delete(id);
       if (button && button.isConnected) {
         button.removeAttribute('aria-busy');
       }
@@ -509,9 +559,9 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
       '[' + ATTR + ']::before, [' + ATTR + ']::after { content:none !important; display:none !important; background:none !important; box-shadow:none !important; border:0 !important; }',
       '[' + ATTR + '] svg { display:block !important; align-self:center !important; flex:0 0 26px !important; width:26px !important; height:26px !important; min-width:26px !important; min-height:26px !important; max-width:26px !important; max-height:26px !important; margin:0 auto !important; padding:0 !important; background:transparent !important; border:0 !important; border-radius:0 !important; box-shadow:none !important; fill:none !important; stroke:currentColor !important; pointer-events:none !important; opacity:1 !important; }',
       '[' + ATTR + '] svg * { stroke:currentColor !important; fill:none !important; stroke-width:2.7px !important; stroke-linecap:round !important; stroke-linejoin:round !important; }',
-      '[' + ATTR + '] [data-octo-quick-repost-label] { display:block !important; position:static !important; align-self:center !important; justify-self:center !important; flex:0 0 auto !important; box-sizing:border-box !important; width:max-content !important; min-width:0 !important; max-width:none !important; margin:0 !important; padding:0 !important; left:auto !important; right:auto !important; transform:none !important; translate:none !important; overflow:visible !important; white-space:nowrap !important; text-align:center !important; text-indent:0 !important; color:#fff !important; -webkit-text-fill-color:#fff !important; opacity:1 !important; visibility:visible !important; background:transparent !important; border:0 !important; box-shadow:none !important; pointer-events:none !important; }',
-      '[' + ATTR + '][' + STATE_ATTR + '="on"] { color:#fff !important; }',
-      '[' + ATTR + '][' + STATE_ATTR + '="on"] svg, [' + ATTR + '][' + STATE_ATTR + '="on"] svg * { color:#2CC8FF !important; stroke:#2CC8FF !important; }',
+      '[' + ATTR + '] [data-octo-quick-repost-label] { display:block !important; position:static !important; align-self:center !important; justify-self:center !important; flex:0 0 auto !important; box-sizing:border-box !important; width:max-content !important; min-width:0 !important; max-width:none !important; margin:0 !important; padding:0 !important; left:auto !important; right:auto !important; transform:none !important; translate:none !important; overflow:visible !important; white-space:nowrap !important; text-align:center !important; text-indent:0 !important; color:inherit !important; -webkit-text-fill-color:currentColor !important; opacity:1 !important; visibility:visible !important; background:transparent !important; border:0 !important; box-shadow:none !important; pointer-events:none !important; }',
+      '[' + ATTR + '][' + STATE_ATTR + '="on"] { color:var(--octo-quick-repost-active, #8b80f9) !important; }',
+      '[' + ATTR + '][' + STATE_ATTR + '="on"] svg, [' + ATTR + '][' + STATE_ATTR + '="on"] svg * { color:var(--octo-quick-repost-active, #8b80f9) !important; stroke:var(--octo-quick-repost-active, #8b80f9) !important; }',
       '[' + ATTR + '][aria-busy="true"] { cursor:progress !important; opacity:1 !important; }',
       '[' + ATTR + ']:focus-visible { outline:2px solid rgba(44,200,255,.65) !important; outline-offset:3px !important; }'
     ].join('\n');
@@ -545,10 +595,14 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
       syncButtonMetrics(button, section, sourceItem);
       const id = itemId(section);
       const hasRemembered = Boolean(id && states.has(id));
-      const remembered = hasRemembered ? states.get(id) === true : false;
+      const remembered = hasRemembered ? states.get(id) : false;
       const actual = readNativeState(section);
-      // The stored state of this exact video wins after a user action. Native
-      // state is used only to initialize videos not yet touched by this plugin.
+      // Do not let TikTok's intermediate DOM/ARIA mutations overwrite the
+      // visible state while the share-menu action is still being committed.
+      // performRepost updates this video's state before releasing its lock.
+      if (busyIds.has(id) && button.hasAttribute(STATE_ATTR)) continue;
+      // Per-video in-memory state wins after a user action. Native state
+      // initializes only videos that have no saved state yet.
       setState(section, button, hasRemembered ? remembered : actual === true);
     }
     // Remove controls whose action column was replaced by TikTok.
@@ -599,11 +653,11 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
         subtree: true,
         childList: true,
         attributes: true,
-        attributeFilter: ['data-e2e', 'aria-pressed', 'href', 'src', 'poster', 'data-video-id', 'data-item-id', 'class']
+        // Avoid watching generic class churn from likes, animations and hover.
+        attributeFilter: ['data-e2e', 'aria-pressed', 'href', 'src', 'poster', 'data-video-id', 'data-item-id']
       });
     }
     window.addEventListener('resize', scheduleScan, { passive: true });
-    window.addEventListener('scroll', scheduleScan, { passive: true, capture: true });
     document.addEventListener('visibilitychange', scheduleScan);
     scan();
   }
@@ -614,7 +668,6 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
     clearTimeout(debounceTimer);
     debounceTimer = 0;
     window.removeEventListener('resize', scheduleScan);
-    window.removeEventListener('scroll', scheduleScan, true);
     document.removeEventListener('visibilitychange', scheduleScan);
     removeButtons();
     const oldStyle = document.getElementById(STYLE_ID);
@@ -623,6 +676,7 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
   }
 
   const manager = {
+    setTheme,
     setEnabled(value) {
       enabled = Boolean(value);
       if (enabled) start();
@@ -631,7 +685,6 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
     refresh() {
       if (!enabled || stopped) return;
       scheduleScan();
-      setTimeout(() => { if (enabled && !stopped) scheduleScan(); }, 320);
     },
     stop() {
       if (stopped) return;
@@ -642,12 +695,13 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
     }
   };
   globalThis[KEY] = manager;
+  manager.setTheme(args && args.theme);
   manager.setEnabled(Boolean(args && args.enabled));
   return true;
 })()`;
 
 const PAGE_UPDATE = String.raw`(() => {
-  const manager = globalThis.__octoZedQuickRepostV3;
+  const manager = globalThis.__octoZedQuickRepostV4;
   if (!manager) return false;
   manager.setEnabled(Boolean(args && args.enabled));
   manager.refresh();
@@ -655,13 +709,13 @@ const PAGE_UPDATE = String.raw`(() => {
 })()`;
 
 const PAGE_REFRESH = String.raw`(() => {
-  const manager = globalThis.__octoZedQuickRepostV3;
+  const manager = globalThis.__octoZedQuickRepostV4;
   if (manager) manager.refresh();
   return Boolean(manager);
 })()`;
 
 const PAGE_STOP = String.raw`(() => {
-  const manager = globalThis.__octoZedQuickRepostV3;
+  const manager = globalThis.__octoZedQuickRepostV4;
   if (manager) manager.stop();
   return true;
 })()`;
@@ -692,7 +746,8 @@ async function mountOrUpdate() {
   }
   pageRunBusy = true;
   try {
-    await runPage(PAGE_BOOTSTRAP, { enabled: true });
+    try { currentTheme = await octo.theme.get(); } catch (_) {}
+    await runPage(PAGE_BOOTSTRAP, { enabled: true, theme: currentTheme });
   } finally {
     pageRunBusy = false;
     if (pageRunQueued) {
@@ -723,6 +778,10 @@ octo.onPageNavigate(() => mountOrUpdate());
 octo.onSettingsChange(async values => {
   enabled = readEnabled(values);
   await mountOrUpdate();
+});
+octo.onThemeChange(theme => {
+  currentTheme = theme || null;
+  if (activated) return runPage(PAGE_BOOTSTRAP, { enabled, theme: currentTheme });
 });
 
 octo.onDeactivate(async () => {
@@ -1425,7 +1484,7 @@ octo.onDeactivate(async () => {
 /* ---- Image Zoom & Comment Stickers ---- */
 ;(function ImageZoomModule() {
 'use strict';
-const KEY = '__octoZedImageZoomV104';
+const KEY = '__octoZedImageZoomV105';
 const DOWNLOAD_CHANNEL = 'zedaddons-image-zoom-download';
 const DOWNLOAD_RESULT_CHANNEL = 'zedaddons-image-zoom-download-result';
 let activated = false;
@@ -1433,11 +1492,12 @@ let enabled = true;
 let busy = false;
 let queued = false;
 let offDownloadMessage = null;
+let currentTheme = null;
 
 const PAGE_BOOTSTRAP = String.raw`(() => {
-  const KEY = '__octoZedImageZoomV104';
+  const KEY = '__octoZedImageZoomV105';
   const old = globalThis[KEY];
-  if (old) { old.setEnabled(Boolean(args && args.enabled)); return true; }
+  if (old) { old.setTheme(args && args.theme); old.setEnabled(Boolean(args && args.enabled)); return true; }
   const OVERLAY_ID = '__octo_zed_image_zoom_overlay';
   const DOWNLOAD_CHANNEL = 'zedaddons-image-zoom-download';
   const DOWNLOAD_RESULT_CHANNEL = 'zedaddons-image-zoom-download-result';
@@ -1445,7 +1505,12 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
   let pointer = null, enabled = false, stopped = false;
   let imagePlaceholder = null, imageOriginalStyle = null, imageOriginalDraggable = null, imageEvents = null;
   let commentContext = null;
+  let themeTokens = (args && args.theme && args.theme.tokens) || {};
   let downloadSequence = 0;
+  function token(name, fallback) {
+    const value = themeTokens && themeTokens[name];
+    return typeof value === 'string' && value.trim() ? value : fallback;
+  }
   const pendingDownloads = new Map();
   const MIN_SCALE = 1, MAX_SCALE = 6;
 
@@ -1486,7 +1551,7 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
   function makeButton(label, title, action) {
     const b = document.createElement('button');
     b.type = 'button'; b.textContent = label; b.title = title;
-    Object.assign(b.style, { minWidth:'38px', height:'36px', padding:'0 11px', border:'1px solid rgba(255,255,255,.25)', borderRadius:'10px', background:'rgba(30,30,35,.92)', color:'#fff', font:'600 14px system-ui', cursor:'pointer', whiteSpace:'nowrap' });
+    Object.assign(b.style, { minWidth:'38px', height:'36px', padding:'0 11px', border:'1px solid ' + token('outlineVariant', 'rgba(255,255,255,.25)'), borderRadius:'10px', background:token('surfaceContainerHigh', token('surfaceContainer', 'rgba(30,30,35,.92)')), color:token('onSurface', '#fff'), font:'600 14px system-ui', cursor:'pointer', whiteSpace:'nowrap' });
     b.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); action(); });
     return b;
   }
@@ -1546,51 +1611,35 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
   const TEXT_SELECTOR = '[data-e2e^="comment-level-" i], [data-e2e*="comment-text" i], [class*="CommentText"], [class*="commentText"]';
   function findCommentContext(img) {
     if (!img) return null;
-    // TikTok changes comment wrapper class names frequently. Walk up from the
-    // sticker and select the nearest ancestor that contains comment metadata.
-    let best = null;
-    let node = img.parentElement;
-    for (let depth = 0; node && depth < 12; depth++, node = node.parentElement) {
-      const marker = String(node.getAttribute && node.getAttribute('data-e2e') || '');
-      const authorNode = node.querySelector && node.querySelector(AUTHOR_SELECTOR);
-      const textNode = node.querySelector && node.querySelector(TEXT_SELECTOR);
-      const replyNodes = node.querySelectorAll ? node.querySelectorAll('button, [role="button"], [data-e2e*="reply" i]') : [];
-      const hasReply = Array.from(replyNodes).some(el => {
-        const label = cleanText(el.getAttribute('aria-label') || el.innerText || el.textContent);
-        const data = String(el.getAttribute('data-e2e') || '');
-        return /reply/i.test(data) || /^(ответить|reply)$/i.test(label);
-      });
-      const score = (authorNode ? 4 : 0) + (textNode ? 4 : 0) + (hasReply ? 2 : 0) + (/comment-item/i.test(marker) ? 3 : 0);
-      if (score && (!best || score > best.score)) best = { root: node, authorNode, textNode, score };
-      // A clearly marked comment item is the preferred boundary.
-      if (/comment-item/i.test(marker) && score) { best = { root: node, authorNode, textNode, score }; break; }
+    // Do not inspect large feed ancestors for every image. Only enter the
+    // comment path when the image is inside a recognizable comment/sticker node.
+    const marker = img.closest(
+      '[data-e2e*="comment" i], [class*="Comment"], [class*="comment"], [class*="Sticker"], [class*="sticker"]'
+    );
+    if (!marker) return null;
+    let root = marker;
+    // Find the smallest nearby wrapper that contains both author and text.
+    for (let depth = 0; root && depth < 5; depth++, root = root.parentElement) {
+      const authorNode = root.querySelector(AUTHOR_SELECTOR);
+      const textNode = root.querySelector(TEXT_SELECTOR);
+      if (authorNode || textNode) {
+        const boundedRoot = root;
+        const replyNodes = boundedRoot.querySelectorAll('button, [role="button"], [data-e2e*="reply" i]');
+        const replyTarget = Array.from(replyNodes).find(el => {
+          const label = cleanText(el.getAttribute('aria-label') || el.innerText || el.textContent);
+          return /reply/i.test(String(el.getAttribute('data-e2e') || '')) || /^(ответить|reply)$/i.test(label);
+        }) || null;
+        let author = cleanText(authorNode && (authorNode.innerText || authorNode.textContent)).replace(/^@/, '');
+        if (!author && authorNode && authorNode.getAttribute) {
+          const match = String(authorNode.getAttribute('href') || '').match(/\/@([^/?]+)/);
+          if (match) author = match[1];
+        }
+        let text = cleanText(textNode && (textNode.innerText || textNode.textContent));
+        if (!text && textNode) text = cleanText(textNode.textContent);
+        return { root: boundedRoot, author, text, replyTarget };
+      }
     }
-    if (!best) return null;
-    const root = best.root;
-    const authorNode = best.authorNode || root.querySelector(AUTHOR_SELECTOR);
-    let author = cleanText(authorNode && (authorNode.innerText || authorNode.textContent)).replace(/^@/, '');
-    if (!author && authorNode && authorNode.getAttribute) {
-      const href = authorNode.getAttribute('href') || '';
-      const match = href.match(/\/@([^/?]+)/);
-      if (match) author = match[1];
-    }
-    const textNode = best.textNode || root.querySelector(TEXT_SELECTOR);
-    let text = cleanText(textNode && (textNode.innerText || textNode.textContent));
-    // Fallback: collect readable text from the chosen comment only, excluding controls.
-    if (!text) {
-      const clone = root.cloneNode(true);
-      clone.querySelectorAll('img, svg, button, [role="button"], time, [data-e2e*="like" i], [data-e2e*="reply" i]').forEach(el => el.remove());
-      text = cleanText(clone.innerText || clone.textContent);
-      if (author) text = cleanText(text.split(author).join('')); 
-      if (text.length > 900) text = text.slice(0, 900).trim() + '…';
-    }
-    const replyNodes = Array.from(root.querySelectorAll('button, [role="button"], [data-e2e*="reply" i]'));
-    const replyTarget = replyNodes.find(el => {
-      const marker = String(el.getAttribute('data-e2e') || '');
-      const label = cleanText(el.getAttribute('aria-label') || el.innerText || el.textContent);
-      return /comment.*reply|reply/i.test(marker) || /^(ответить|reply)$/i.test(label);
-    }) || null;
-    return { root, author, text, replyTarget };
+    return null;
   }
   function replyToComment() {
     const target = commentContext && commentContext.replyTarget;
@@ -1602,13 +1651,13 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
   function makeCommentPanel(context) {
     if (!context || (!context.author && !context.text && !context.replyTarget)) return null;
     const panel = document.createElement('div');
-    Object.assign(panel.style, { position:'absolute', left:'50%', bottom:'14px', transform:'translateX(-50%)', zIndex:'3', display:'flex', alignItems:'center', gap:'12px', width:'min(900px, calc(100vw - 32px))', maxHeight:'23vh', boxSizing:'border-box', padding:'12px 14px', border:'1px solid rgba(255,255,255,.16)', borderRadius:'14px', background:'rgba(20,20,24,.94)', color:'#fff', boxShadow:'0 10px 35px rgba(0,0,0,.35)', fontFamily:'system-ui, sans-serif', textAlign:'left', cursor:'default' });
+    Object.assign(panel.style, { position:'absolute', left:'50%', bottom:'14px', transform:'translateX(-50%)', zIndex:'3', display:'flex', alignItems:'center', gap:'12px', width:'min(900px, calc(100vw - 32px))', maxHeight:'23vh', boxSizing:'border-box', padding:'12px 14px', border:'1px solid ' + token('outlineVariant', 'rgba(255,255,255,.16)'), borderRadius:'14px', background:token('surfaceContainerHigh', token('surfaceContainer', 'rgba(20,20,24,.94)')), color:token('onSurface', '#fff'), boxShadow:'0 10px 35px rgba(0,0,0,.35)', fontFamily:'system-ui, sans-serif', textAlign:'left', cursor:'default' });
     const body = document.createElement('div');
     Object.assign(body.style, { flex:'1 1 auto', minWidth:'0', overflow:'auto', maxHeight:'calc(23vh - 24px)' });
     if (context.author) {
       const author = document.createElement('div');
       author.textContent = '@' + context.author;
-      Object.assign(author.style, { fontSize:'12px', fontWeight:'700', color:'rgba(255,255,255,.72)', marginBottom:'4px' });
+      Object.assign(author.style, { fontSize:'12px', fontWeight:'700', color:token('onSurfaceVariant', 'rgba(255,255,255,.72)'), marginBottom:'4px' });
       body.appendChild(author);
     }
     if (context.text) {
@@ -1618,7 +1667,17 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
       body.appendChild(text);
     }
     panel.appendChild(body);
-    if (context.replyTarget) panel.appendChild(makeButton('Ответить', 'Ответить на этот комментарий', replyToComment));
+    if (context.replyTarget) {
+      const replyButton = makeButton('Ответить', 'Ответить на этот комментарий', replyToComment);
+      Object.assign(replyButton.style, {
+        background: token('primary', '#8b80f9'),
+        color: token('onPrimary', '#fff'),
+        borderColor: token('primary', '#8b80f9'),
+        flex: '0 0 auto'
+      });
+      replyButton.textContent = 'Ответить на комментарий';
+      panel.appendChild(replyButton);
+    }
     return panel;
   }
   function open(sourceImage, alt, context) {
@@ -1687,8 +1746,16 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
     const img = target && target.closest ? target.closest('img') : null;
     if (!img || !img.isConnected) return null;
     if (img.closest('#' + OVERLAY_ID + ', [data-octo-plugin-ui], video, [data-e2e*="avatar" i]')) return null;
-    // Never hijack video cards, video covers, or links to a video.
-    if (img.closest('a[href*="/video/"], a[href*="/live/"], [data-e2e="feed-video"] video')) return null;
+    // Never intercept video previews/posters: the video card must retain its
+    // native click handler so playback opens normally.
+    if (img.closest(
+      'a[href*="/video/"], a[href*="/live/"], [data-e2e*="video" i], ' +
+      '[class*="VideoCard"], [class*="VideoPreview"], [class*="video-card"], [class*="videoPreview"]'
+    )) return null;
+    let ancestor = img.parentElement;
+    for (let depth = 0; ancestor && depth < 5 && ancestor !== document.body; depth++, ancestor = ancestor.parentElement) {
+      if (ancestor.querySelector && ancestor.querySelector('video')) return null;
+    }
     const sources = sourcesFromImage(img);
     const src = sources.find(isAllowedImageHost) || '';
     const alt = String(img.getAttribute('alt') || '').toLowerCase();
@@ -1713,13 +1780,16 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
   function stop() { document.removeEventListener('click', onClick, true); close(); }
   const manager = {
     setEnabled(value) { enabled = Boolean(value); if (enabled) start(); else stop(); },
+    setTheme(theme) {
+      themeTokens = theme && theme.tokens && typeof theme.tokens === 'object' ? theme.tokens : {};
+    },
     stop() { if (stopped) return; stopped=true; enabled=false; stop(); try { delete globalThis[KEY]; } catch (_) { globalThis[KEY]=null; } }
   };
   globalThis[KEY] = manager;
   manager.setEnabled(Boolean(args && args.enabled));
   return true;
 })()`;
-const PAGE_STOP = String.raw`(() => { const m=globalThis.__octoZedImageZoomV104; if(m) m.stop(); return true; })()`;
+const PAGE_STOP = String.raw`(() => { const m=globalThis.__octoZedImageZoomV105; if(m) m.stop(); return true; })()`;
 
 function isAllowedDownloadUrl(raw) {
   try {
@@ -1772,9 +1842,10 @@ function stopDownloadBridge() {
 }
 async function sync() {
   if (!activated) return;
+  try { currentTheme = await octo.theme.get(); } catch (_) {}
   if (busy) { queued = true; return; }
   busy = true;
-  try { await octo.page.run(PAGE_BOOTSTRAP, { enabled }); }
+  try { await octo.page.run(PAGE_BOOTSTRAP, { enabled, theme: currentTheme }); }
   catch (error) { octo.log('Приближение изображений: ошибка подключения', String(error && error.message || error)); }
   finally { busy = false; if (queued) { queued=false; await sync(); } }
 }
@@ -1783,6 +1854,12 @@ octo.onActivate(async () => { activated=true; enabled=readEnabled(octo.settings.
 octo.onPageReady(() => sync());
 octo.onPageNavigate(() => sync());
 octo.onSettingsChange(values => { enabled=readEnabled(values); return sync(); });
+octo.onThemeChange(theme => {
+  currentTheme = theme || null;
+  if (activated) return octo.page.run(PAGE_BOOTSTRAP, { enabled, theme: currentTheme }).catch(error => {
+    octo.log('Приближение изображений: не удалось обновить тему', String(error && error.message || error));
+  });
+});
 octo.onDeactivate(async () => { activated=false; queued=false; try { await octo.page.run(PAGE_STOP); } catch (_) {} stopDownloadBridge(); });
 })();
 
