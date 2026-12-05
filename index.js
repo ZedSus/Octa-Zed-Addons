@@ -1266,10 +1266,14 @@ const PAGE_BOOTSTRAP = String.raw`(() => {
       applyRecommendationsRotation(video, record.target, record, record.angle);
     }
     const size = 40;
-    const left = Math.min(innerWidth - size - 8, Math.max(8, frame.left + frame.width - size - 14));
-    const top = Math.min(innerHeight - size - 8, Math.max(8, frame.top + 14));
     button.style.display = 'flex';
-    button.style.transform = 'translate(' + Math.round(left) + 'px,' + Math.round(top) + 'px)';
+    // Stable viewport position: main feed = upper-right; profile/video detail = lower-left.
+    const alternativePage = /^\/@[^/]+\/(?:video|photo)\//i.test(String(location.pathname || ''));
+    button.style.left = alternativePage ? '16px' : 'auto';
+    button.style.right = alternativePage ? 'auto' : '16px';
+    button.style.top = alternativePage ? 'auto' : '16px';
+    button.style.bottom = alternativePage ? '16px' : 'auto';
+    button.style.transform = 'none';
   }
 
   function scheduleRefresh() {
@@ -1417,6 +1421,371 @@ octo.onDeactivate(async () => {
 });
 
 })();
+
+/* ---- Image Zoom & Comment Stickers ---- */
+;(function ImageZoomModule() {
+'use strict';
+const KEY = '__octoZedImageZoomV104';
+const DOWNLOAD_CHANNEL = 'zedaddons-image-zoom-download';
+const DOWNLOAD_RESULT_CHANNEL = 'zedaddons-image-zoom-download-result';
+let activated = false;
+let enabled = true;
+let busy = false;
+let queued = false;
+let offDownloadMessage = null;
+
+const PAGE_BOOTSTRAP = String.raw`(() => {
+  const KEY = '__octoZedImageZoomV104';
+  const old = globalThis[KEY];
+  if (old) { old.setEnabled(Boolean(args && args.enabled)); return true; }
+  const OVERLAY_ID = '__octo_zed_image_zoom_overlay';
+  const DOWNLOAD_CHANNEL = 'zedaddons-image-zoom-download';
+  const DOWNLOAD_RESULT_CHANNEL = 'zedaddons-image-zoom-download-result';
+  let overlay = null, image = null, scale = 1, panX = 0, panY = 0;
+  let pointer = null, enabled = false, stopped = false;
+  let imagePlaceholder = null, imageOriginalStyle = null, imageOriginalDraggable = null, imageEvents = null;
+  let commentContext = null;
+  let downloadSequence = 0;
+  const pendingDownloads = new Map();
+  const MIN_SCALE = 1, MAX_SCALE = 6;
+
+  function setTransform() {
+    if (!image) return;
+    image.style.transform = 'translate(' + panX + 'px,' + panY + 'px) scale(' + scale + ')';
+  }
+  function setScale(next) {
+    scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, Number(next) || 1));
+    if (scale === 1) { panX = 0; panY = 0; }
+    setTransform();
+    const value = overlay && overlay.querySelector('[data-zoom-value]');
+    if (value) value.textContent = Math.round(scale * 100) + '%';
+  }
+  function close() {
+    if (!overlay) return;
+    // Return the original DOM image to its exact position. Reusing the already-rendered
+    // element avoids a second CDN request, which often fails for TikTok signed URLs.
+    if (image && imagePlaceholder && imagePlaceholder.parentNode) {
+      if (imageOriginalStyle === null) image.removeAttribute('style'); else image.setAttribute('style', imageOriginalStyle);
+      if (imageOriginalDraggable === null) image.removeAttribute('draggable'); else image.setAttribute('draggable', imageOriginalDraggable);
+      imagePlaceholder.parentNode.replaceChild(image, imagePlaceholder);
+    } else if (imagePlaceholder && imagePlaceholder.parentNode) {
+      imagePlaceholder.remove();
+    }
+    overlay.remove(); overlay = null; image = null; pointer = null; imagePlaceholder = null;
+    imageOriginalStyle = null; imageOriginalDraggable = null; commentContext = null;
+    if (imageEvents) { imageEvents.abort(); imageEvents = null; }
+    document.removeEventListener('keydown', onKeyDown, true);
+  }
+  function onKeyDown(event) { if (event.key === 'Escape' && overlay) { event.preventDefault(); close(); } }
+  function onWheel(event) {
+    if (!overlay) return;
+    event.preventDefault(); event.stopPropagation();
+    const direction = event.deltaY < 0 ? 1 : -1;
+    setScale(scale + direction * (event.ctrlKey ? 0.35 : 0.2));
+  }
+  function makeButton(label, title, action) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = label; b.title = title;
+    Object.assign(b.style, { minWidth:'38px', height:'36px', padding:'0 11px', border:'1px solid rgba(255,255,255,.25)', borderRadius:'10px', background:'rgba(30,30,35,.92)', color:'#fff', font:'600 14px system-ui', cursor:'pointer', whiteSpace:'nowrap' });
+    b.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); action(); });
+    return b;
+  }
+  function downloadName(url, mime) {
+    let ext = '';
+    try { ext = new URL(url, location.href).pathname.split('.').pop().split(/[~?]/)[0].toLowerCase(); } catch (_) {}
+    if (!/^(png|jpe?g|gif|webp|awebp|avif|bmp|mp4|webm)$/.test(ext)) {
+      const type = String(mime || '').toLowerCase();
+      ext = type.includes('gif') ? 'gif' : type.includes('png') ? 'png' : type.includes('jpeg') ? 'jpg' : type.includes('mp4') ? 'mp4' : type.includes('webm') ? 'webm' : type.includes('avif') ? 'avif' : 'webp';
+    }
+    return 'tiktok-media-' + Date.now() + '.' + ext;
+  }
+  function downloadImage(button) {
+    if (!image) return;
+    const source = image.currentSrc || image.getAttribute('src') || image.getAttribute('data-src') || '';
+    if (!source) {
+      button.textContent = '!'; button.title = 'Не найден исходный файл';
+      return;
+    }
+    const requestId = 'zed-image-' + Date.now() + '-' + (++downloadSequence);
+    const originalLabel = button.textContent;
+    pendingDownloads.set(requestId, { button, originalLabel });
+    button.disabled = true; button.textContent = '…'; button.title = 'Подготовка файла';
+    try {
+      octoBridge.emit(DOWNLOAD_CHANNEL, {
+        id: requestId,
+        url: source,
+        filename: downloadName(source, image.getAttribute('type') || '')
+      });
+    } catch (error) {
+      pendingDownloads.delete(requestId);
+      button.disabled = false; button.textContent = '!';
+      button.title = 'Не удалось начать скачивание';
+    }
+  }
+  octoBridge.on(DOWNLOAD_RESULT_CHANNEL, result => {
+    const requestId = String(result && result.id || '');
+    const pending = pendingDownloads.get(requestId);
+    if (!pending) return;
+    pendingDownloads.delete(requestId);
+    const button = pending.button;
+    if (!button || !button.isConnected) return;
+    button.disabled = false;
+    button.textContent = result && result.ok ? '✓' : '!';
+    button.title = result && result.ok
+      ? 'Сохранено: ' + String(result.filename || 'файл')
+      : 'Ошибка скачивания: ' + String(result && result.error || 'не удалось сохранить файл');
+    setTimeout(() => {
+      if (button.isConnected) {
+        button.textContent = pending.originalLabel;
+        button.title = 'Скачать изображение, стикер или GIF';
+      }
+    }, 2400);
+  });
+  function cleanText(value) { return String(value || '').replace(/\s+/g, ' ').trim(); }
+  const AUTHOR_SELECTOR = '[data-e2e*="comment-username" i], [data-e2e*="comment-author" i], [class*="CommentUsername"], [class*="commentUsername"], a[href*="/@"]';
+  const TEXT_SELECTOR = '[data-e2e^="comment-level-" i], [data-e2e*="comment-text" i], [class*="CommentText"], [class*="commentText"]';
+  function findCommentContext(img) {
+    if (!img) return null;
+    // TikTok changes comment wrapper class names frequently. Walk up from the
+    // sticker and select the nearest ancestor that contains comment metadata.
+    let best = null;
+    let node = img.parentElement;
+    for (let depth = 0; node && depth < 12; depth++, node = node.parentElement) {
+      const marker = String(node.getAttribute && node.getAttribute('data-e2e') || '');
+      const authorNode = node.querySelector && node.querySelector(AUTHOR_SELECTOR);
+      const textNode = node.querySelector && node.querySelector(TEXT_SELECTOR);
+      const replyNodes = node.querySelectorAll ? node.querySelectorAll('button, [role="button"], [data-e2e*="reply" i]') : [];
+      const hasReply = Array.from(replyNodes).some(el => {
+        const label = cleanText(el.getAttribute('aria-label') || el.innerText || el.textContent);
+        const data = String(el.getAttribute('data-e2e') || '');
+        return /reply/i.test(data) || /^(ответить|reply)$/i.test(label);
+      });
+      const score = (authorNode ? 4 : 0) + (textNode ? 4 : 0) + (hasReply ? 2 : 0) + (/comment-item/i.test(marker) ? 3 : 0);
+      if (score && (!best || score > best.score)) best = { root: node, authorNode, textNode, score };
+      // A clearly marked comment item is the preferred boundary.
+      if (/comment-item/i.test(marker) && score) { best = { root: node, authorNode, textNode, score }; break; }
+    }
+    if (!best) return null;
+    const root = best.root;
+    const authorNode = best.authorNode || root.querySelector(AUTHOR_SELECTOR);
+    let author = cleanText(authorNode && (authorNode.innerText || authorNode.textContent)).replace(/^@/, '');
+    if (!author && authorNode && authorNode.getAttribute) {
+      const href = authorNode.getAttribute('href') || '';
+      const match = href.match(/\/@([^/?]+)/);
+      if (match) author = match[1];
+    }
+    const textNode = best.textNode || root.querySelector(TEXT_SELECTOR);
+    let text = cleanText(textNode && (textNode.innerText || textNode.textContent));
+    // Fallback: collect readable text from the chosen comment only, excluding controls.
+    if (!text) {
+      const clone = root.cloneNode(true);
+      clone.querySelectorAll('img, svg, button, [role="button"], time, [data-e2e*="like" i], [data-e2e*="reply" i]').forEach(el => el.remove());
+      text = cleanText(clone.innerText || clone.textContent);
+      if (author) text = cleanText(text.split(author).join('')); 
+      if (text.length > 900) text = text.slice(0, 900).trim() + '…';
+    }
+    const replyNodes = Array.from(root.querySelectorAll('button, [role="button"], [data-e2e*="reply" i]'));
+    const replyTarget = replyNodes.find(el => {
+      const marker = String(el.getAttribute('data-e2e') || '');
+      const label = cleanText(el.getAttribute('aria-label') || el.innerText || el.textContent);
+      return /comment.*reply|reply/i.test(marker) || /^(ответить|reply)$/i.test(label);
+    }) || null;
+    return { root, author, text, replyTarget };
+  }
+  function replyToComment() {
+    const target = commentContext && commentContext.replyTarget;
+    close();
+    if (!target || !target.isConnected) return;
+    try { target.scrollIntoView({ block:'center', behavior:'instant' }); } catch (_) {}
+    try { target.click(); } catch (_) {}
+  }
+  function makeCommentPanel(context) {
+    if (!context || (!context.author && !context.text && !context.replyTarget)) return null;
+    const panel = document.createElement('div');
+    Object.assign(panel.style, { position:'absolute', left:'50%', bottom:'14px', transform:'translateX(-50%)', zIndex:'3', display:'flex', alignItems:'center', gap:'12px', width:'min(900px, calc(100vw - 32px))', maxHeight:'23vh', boxSizing:'border-box', padding:'12px 14px', border:'1px solid rgba(255,255,255,.16)', borderRadius:'14px', background:'rgba(20,20,24,.94)', color:'#fff', boxShadow:'0 10px 35px rgba(0,0,0,.35)', fontFamily:'system-ui, sans-serif', textAlign:'left', cursor:'default' });
+    const body = document.createElement('div');
+    Object.assign(body.style, { flex:'1 1 auto', minWidth:'0', overflow:'auto', maxHeight:'calc(23vh - 24px)' });
+    if (context.author) {
+      const author = document.createElement('div');
+      author.textContent = '@' + context.author;
+      Object.assign(author.style, { fontSize:'12px', fontWeight:'700', color:'rgba(255,255,255,.72)', marginBottom:'4px' });
+      body.appendChild(author);
+    }
+    if (context.text) {
+      const text = document.createElement('div');
+      text.textContent = context.text;
+      Object.assign(text.style, { fontSize:'14px', lineHeight:'1.4', overflowWrap:'anywhere', whiteSpace:'pre-wrap' });
+      body.appendChild(text);
+    }
+    panel.appendChild(body);
+    if (context.replyTarget) panel.appendChild(makeButton('Ответить', 'Ответить на этот комментарий', replyToComment));
+    return panel;
+  }
+  function open(sourceImage, alt, context) {
+    if (!sourceImage || stopped || !sourceImage.isConnected) return;
+    close(); scale = 1; panX = 0; panY = 0;
+    image = sourceImage;
+    commentContext = context || null;
+    imageOriginalStyle = image.getAttribute('style');
+    imageOriginalDraggable = image.getAttribute('draggable');
+    imagePlaceholder = document.createComment('octo-image-zoom-placeholder');
+    image.parentNode.insertBefore(imagePlaceholder, image);
+    overlay = document.createElement('div'); overlay.id = OVERLAY_ID;
+    Object.assign(overlay.style, { position:'fixed', inset:'0', zIndex:'2147483646', display:'flex', alignItems:'center', justifyContent:'center', padding:'64px 24px 76px', background:'rgba(0,0,0,.94)', cursor:'zoom-out', touchAction:'none', overflow:'hidden' });
+    overlay.addEventListener('wheel', onWheel, { passive:false, capture:true });
+    const toolbar = document.createElement('div');
+    Object.assign(toolbar.style, { position:'absolute', top:'14px', right:'14px', zIndex:'3', display:'flex', alignItems:'center', gap:'8px', padding:'8px', borderRadius:'14px', background:'rgba(15,15,18,.82)', maxWidth:'calc(100vw - 28px)', overflowX:'auto' });
+    const value = document.createElement('span'); value.dataset.zoomValue='1'; value.textContent='100%';
+    Object.assign(value.style, { minWidth:'56px', textAlign:'center', color:'#fff', font:'600 12px system-ui' });
+    toolbar.appendChild(makeButton('−','Уменьшить', () => setScale(scale - .25)));
+    toolbar.appendChild(value);
+    toolbar.appendChild(makeButton('+','Увеличить', () => setScale(scale + .25)));
+    toolbar.appendChild(makeButton('↺','Сбросить масштаб', () => setScale(1)));
+    const downloadButton = makeButton('Скачать','Скачать изображение, стикер или GIF', () => downloadImage(downloadButton));
+    toolbar.appendChild(downloadButton);
+    toolbar.appendChild(makeButton('×','Закрыть', close));
+    image.alt = String(alt || image.alt || 'Изображение TikTok');
+    // Move the already-loaded DOM image into the viewer instead of requesting its CDN URL again.
+    Object.assign(image.style, { display:'block', maxWidth:'min(94vw, 1500px)', maxHeight:commentContext ? 'calc(100vh - 260px)' : 'calc(100vh - 150px)', width:'auto', height:'auto', objectFit:'contain', transformOrigin:'center center', transition:'transform .08s linear', cursor:'grab', userSelect:'none', pointerEvents:'auto' });
+    image.draggable = false;
+    imageEvents = new AbortController();
+    const imageEventOptions = { signal: imageEvents.signal };
+    image.addEventListener('click', event => event.stopPropagation(), imageEventOptions);
+    image.addEventListener('pointerdown', event => { if (scale <= 1) return; pointer = { id:event.pointerId, x:event.clientX, y:event.clientY, px:panX, py:panY }; image.setPointerCapture(event.pointerId); image.style.cursor='grabbing'; }, imageEventOptions);
+    image.addEventListener('pointermove', event => { if (!pointer || pointer.id !== event.pointerId) return; panX = pointer.px + event.clientX - pointer.x; panY = pointer.py + event.clientY - pointer.y; setTransform(); }, imageEventOptions);
+    const endDrag = () => { pointer = null; if (image) image.style.cursor='grab'; };
+    image.addEventListener('pointerup', endDrag, imageEventOptions); image.addEventListener('pointercancel', endDrag, imageEventOptions);
+    overlay.appendChild(image); overlay.appendChild(toolbar);
+    const commentPanel = makeCommentPanel(commentContext);
+    if (commentPanel) overlay.appendChild(commentPanel);
+    overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
+    document.body.appendChild(overlay);
+    document.addEventListener('keydown', onKeyDown, true);
+  }
+  function sourcesFromImage(img) {
+    if (!img) return [];
+    // Use only URLs attached to the actual img element; never guess parent backgrounds.
+    const values = [img.currentSrc, img.getAttribute('src'), img.getAttribute('data-src')];
+    const srcset = img.getAttribute('srcset') || img.getAttribute('data-srcset') || '';
+    for (const part of srcset.split(',')) {
+      const candidate = part.trim().split(/\s+/)[0];
+      if (candidate) values.push(candidate);
+    }
+    return Array.from(new Set(values.map(value => String(value || '').trim()).filter(Boolean)));
+  }
+  function isAvatar(src, img) {
+    const s = String(src || '').toLowerCase();
+    return /avt-|avatar|profile|cropcenter:100:100/.test(s) || Boolean(img && img.closest('[data-e2e*="avatar" i], [class*="Avatar"], [class*="avatar"]'));
+  }
+  function isAllowedImageHost(src) {
+    try {
+      const host = new URL(src, location.href).hostname.toLowerCase();
+      return /(^|\.)(tiktokcdn(?:-[a-z0-9-]+)?\.com|ibyteimg\.com|byteoversea\.com|muscdn\.com|tiktokv\.com|tiktok\.com)$/.test(host);
+    } catch (_) { return false; }
+  }
+  function findCandidate(target) {
+    const img = target && target.closest ? target.closest('img') : null;
+    if (!img || !img.isConnected) return null;
+    if (img.closest('#' + OVERLAY_ID + ', [data-octo-plugin-ui], video, [data-e2e*="avatar" i]')) return null;
+    // Never hijack video cards, video covers, or links to a video.
+    if (img.closest('a[href*="/video/"], a[href*="/live/"], [data-e2e="feed-video"] video')) return null;
+    const sources = sourcesFromImage(img);
+    const src = sources.find(isAllowedImageHost) || '';
+    const alt = String(img.getAttribute('alt') || '').toLowerCase();
+    const sticker = alt === 'sticker' || /ImgStickerMedia/i.test(String(img.className || '')) || Boolean(img.closest('[data-e2e="comment-sticker-comment"]'));
+    if (!src || isAvatar(src, img)) return null;
+    // Any actual TikTok CDN image is eligible, including post photos and comment stickers.
+    // Exclude tiny interface assets rather than relying on fragile CSS class names.
+    if ((img.naturalWidth && img.naturalWidth < 28) || (img.naturalHeight && img.naturalHeight < 28)) return null;
+    const rect = img.getBoundingClientRect();
+    if (rect.width < 28 || rect.height < 28) return null;
+    return { img, alt: sticker ? 'Стикер TikTok' : (img.alt || 'Изображение TikTok'), comment: findCommentContext(img) };
+  }
+  function onClick(event) {
+    if (!enabled || stopped || overlay) return;
+    const candidate = findCandidate(event.target);
+    if (!candidate) return;
+    event.preventDefault(); event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+    open(candidate.img, candidate.alt, candidate.comment);
+  }
+  function start() { if (!document.body || stopped) return; document.addEventListener('click', onClick, true); }
+  function stop() { document.removeEventListener('click', onClick, true); close(); }
+  const manager = {
+    setEnabled(value) { enabled = Boolean(value); if (enabled) start(); else stop(); },
+    stop() { if (stopped) return; stopped=true; enabled=false; stop(); try { delete globalThis[KEY]; } catch (_) { globalThis[KEY]=null; } }
+  };
+  globalThis[KEY] = manager;
+  manager.setEnabled(Boolean(args && args.enabled));
+  return true;
+})()`;
+const PAGE_STOP = String.raw`(() => { const m=globalThis.__octoZedImageZoomV104; if(m) m.stop(); return true; })()`;
+
+function isAllowedDownloadUrl(raw) {
+  try {
+    const url = new URL(String(raw || ''));
+    return url.protocol === 'https:' && /(^|\.)(tiktokcdn(?:-[a-z0-9-]+)?\.com|ibyteimg\.com|byteoversea\.com|muscdn\.com|tiktokv\.com|tiktok\.com)$/i.test(url.hostname);
+  } catch (_) { return false; }
+}
+function safeDownloadFilename(raw, url) {
+  const allowed = /^(png|jpe?g|gif|webp|awebp|avif|bmp|mp4|webm)$/i;
+  let filename = String(raw || '').split(/[\\/]/).pop().replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 90);
+  if (!filename || !/\.[a-z0-9]{2,5}$/i.test(filename) || !allowed.test(filename.split('.').pop())) {
+    let ext = '';
+    try { ext = new URL(url).pathname.split('.').pop().toLowerCase(); } catch (_) {}
+    if (!allowed.test(ext)) ext = 'webp';
+    filename = 'tiktok-media-' + Date.now() + '.' + ext;
+  }
+  return filename;
+}
+function setupDownloadBridge() {
+  if (offDownloadMessage) return;
+  offDownloadMessage = octo.page.onMessage(DOWNLOAD_CHANNEL, async payload => {
+    const id = String(payload && payload.id || '').slice(0, 100);
+    const url = String(payload && payload.url || '');
+    let result;
+    try {
+      if (!id || !isAllowedDownloadUrl(url)) throw new Error('Недопустимый адрес файла');
+      const filename = safeDownloadFilename(payload && payload.filename, url);
+      const file = await octo.downloads.download(url, {
+        filename,
+        expectedMime: ['image/', 'video/'],
+        referer: 'https://www.tiktok.com/',
+        useSession: true,
+        saveAs: true,
+        wait: true,
+        timeoutMs: 60000
+      });
+      result = { id, ok: Boolean(file && file.state === 'completed'), filename: file && file.filename || filename, error: file && file.error || '' };
+    } catch (error) {
+      result = { id, ok: false, error: String(error && error.message || error).slice(0, 180) };
+      octo.log('Скачивание изображения/стикера: ошибка', result.error);
+    }
+    try { await octo.page.postMessage(DOWNLOAD_RESULT_CHANNEL, result); }
+    catch (error) { octo.log('Не удалось передать результат скачивания в просмотрщик', String(error && error.message || error)); }
+  });
+}
+function stopDownloadBridge() {
+  if (!offDownloadMessage) return;
+  try { offDownloadMessage(); } catch (_) {}
+  offDownloadMessage = null;
+}
+async function sync() {
+  if (!activated) return;
+  if (busy) { queued = true; return; }
+  busy = true;
+  try { await octo.page.run(PAGE_BOOTSTRAP, { enabled }); }
+  catch (error) { octo.log('Приближение изображений: ошибка подключения', String(error && error.message || error)); }
+  finally { busy = false; if (queued) { queued=false; await sync(); } }
+}
+function readEnabled(values) { return !values || values.enable_image_zoom !== false; }
+octo.onActivate(async () => { activated=true; enabled=readEnabled(octo.settings.get()); setupDownloadBridge(); await sync(); });
+octo.onPageReady(() => sync());
+octo.onPageNavigate(() => sync());
+octo.onSettingsChange(values => { enabled=readEnabled(values); return sync(); });
+octo.onDeactivate(async () => { activated=false; queued=false; try { await octo.page.run(PAGE_STOP); } catch (_) {} stopDownloadBridge(); });
+})();
+
 
 /* ---- Live Skip ---- */
 ;(function LiveSkipModule() {
@@ -1971,7 +2340,7 @@ octo.onDeactivate(async () => {
 /* TikTok Octo — Ускорение видео 1.0.19 */
 'use strict';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const PAGE_STATE_KEY = '__justzixHoldSpeedController119';
 const LEGACY_PAGE_KEYS = [
   '__justzixHoldSpeedController119',
@@ -2002,7 +2371,8 @@ const FEATURE_SETTING_KEYS = Object.freeze([
   'show_quick_repost',
   'show_rotate_button',
   'auto_skip_live',
-  'enable_video_speed'
+  'enable_video_speed',
+  'enable_image_zoom'
 ]);
 const DEFAULT_SPEED = 2;
 const DEFAULT_SHORTCUT = 'Shift+W';
@@ -2021,6 +2391,8 @@ let syncRevision = 0;
 let windowMessageOff = null;
 let videoChangeOff = null;
 let panelRowRegistered = false;
+let lastInstallFailureUrl = '';
+let lastInstallFailureAt = 0;
 
 function isSpeedFeatureEnabled(values) {
   return !values || values.enable_video_speed !== false;
@@ -2977,8 +3349,15 @@ function queuePageSync(url) {
       return await installPageController(requestedUrl);
     } catch (error) {
       pageControllerReady = false;
-      octo.log('Ошибка подключения ускорения:', String(error));
-      try { await octo.notify('Ускорение видео: ошибка подключения. Откройте настройки плагина и посмотрите строку статуса.'); } catch (_) {}
+      const message = String(error && error.message || error);
+      const now = Date.now();
+      // Do not create a top-of-screen toast for an automatic page sync failure.
+      // Log the same URL only once per short interval; status remains available in settings.
+      if (lastInstallFailureUrl !== requestedUrl || now - lastInstallFailureAt > 60000) {
+        lastInstallFailureUrl = requestedUrl;
+        lastInstallFailureAt = now;
+        octo.log('Ошибка подключения ускорения (без всплывающего уведомления):', message);
+      }
       return null;
     }
   });
